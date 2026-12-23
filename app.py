@@ -6,6 +6,7 @@ import tempfile
 import shutil
 import subprocess
 import base64
+import html
 import time
 import zipfile
 from pathlib import Path
@@ -232,16 +233,17 @@ def open_msi_example():
     st.session_state["msi_go"] = True
 
 
-def embed_svg(path: str, caption: str):
-    """Display an SVG file inline using HTML."""
+def embed_figure(path: str, caption: str):
+    """
+    Show a figure as part of the page. st.image() sends it as a separate file, and Streamlit Community Cloud answered these
+    requests with an error (December 2026).
+    """
+    kind = {".svg": "svg+xml", ".png": "png"}.get(Path(path).suffix.lower(), "jpeg")
     try:
-        with open(path, "rb") as f:
-            svg_bytes = f.read()
+        data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
     except OSError:
         return
-    b64 = base64.b64encode(svg_bytes).decode("utf-8")
-    html = f'<img src="data:image/svg+xml;base64,{b64}" alt="{caption}" />'
-    st.markdown(html, unsafe_allow_html=True)
+    st.markdown(f'<img src="data:image/{kind};base64,{data}" alt="{html.escape(caption)}" />', unsafe_allow_html=True)
 
 
 # Local hg38 reference directory, vendored into this repo
@@ -511,10 +513,7 @@ def files_of_run(res: Dict, words: Tuple[str, ...]) -> List[Dict]:
 
 def show_figure(finfo: Dict):
     """A figure as MSIanalyzer made it."""
-    if finfo["name"].lower().endswith(".svg"):
-        embed_svg(finfo["path"], caption=finfo["name"])
-    else:
-        st.image(finfo["path"])
+    embed_figure(finfo["path"], caption=finfo["name"])
 
 
 def read_table(finfo: Dict) -> Optional[pd.DataFrame]:
