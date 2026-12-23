@@ -17,8 +17,9 @@ import pandas as pd
 import streamlit as st
 from streamlit.runtime.scriptrunner import get_script_run_ctx
 
+import closed_pages
 import look
-from emast_page import EXAMPLE_ONE, EXAMPLE_PAIR, MSI_PART, emast_page, open_example, plain
+from emast_page import EXAMPLE_ONE, EXAMPLE_PAIR, MSI_PART, current_run, emast_page, end_measurement, open_example, plain
 
 
 # -------------------------------------------------------------------
@@ -225,6 +226,15 @@ def delete_run(res: Dict):
     res["deleted"] = True           # if MSIanalyzer is still running, it can write new files. They are deleted when it ends
     with res["lock"]:
         shutil.rmtree(res["folder"], ignore_errors=True)
+
+
+def delete_all_runs(state: Dict, emast: Dict):
+    """For a page that was closed. emast: see current_run() in emast_page.py"""
+    end_measurement(emast)
+    runs = [res for res in (state["results"], state["own"]) if res]
+    state.update(results=None, own=None, view="input")
+    for res in runs:
+        delete_run(res)
 
 
 def upload_key(state: Dict) -> str:
@@ -1048,6 +1058,8 @@ def show_example():
 def main():
     st.set_page_config(page_title="MSIanalyzer Web App", page_icon=":material/straighten:", layout="wide")
     st.html(look.STYLE)
+    state, emast = page_state(), current_run()
+    closed_pages.watch(lambda: delete_all_runs(state, emast))
 
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", key="head"):
         with st.container(horizontal=True, vertical_alignment="center", width="content", key="name"):
