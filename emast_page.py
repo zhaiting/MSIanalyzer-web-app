@@ -716,11 +716,23 @@ def measured_table(samples: pd.DataFrame) -> pd.DataFrame:
 # -------------------------------------------------------------------
 # The page
 # -------------------------------------------------------------------
-def stop_run() -> None:
-    """Forget the last run. If it is still going on, end it."""
-    run = st.session_state.pop("emast_run", None)
+def current_run() -> dict:
+    """{"run": the last run}, or empty. For end_measurement(), which has no page any more and so cannot use st.session_state."""
+    return st.session_state.setdefault("emast_current", {})
+
+
+def end_measurement(current: dict) -> None:
+    """For a page that was closed. If its run is still going on, this ends it and deletes its folder."""
+    run = current.pop("run", None)
     if run:
         run["stop"] = True
+
+
+def stop_run() -> None:
+    """Forget the last run. If it is still going on, end it."""
+    current = current_run()
+    current["run"] = st.session_state.pop("emast_run", None)
+    end_measurement(current)
 
 
 def clear_run() -> None:
@@ -829,8 +841,10 @@ def emast_page() -> None:
                 reads = {s: [(EXAMPLE_FILES[s], (HERE / "emast" / "synthetic" / EXAMPLE_FILES[s]).read_bytes())] for s, _ in rows}
             else:
                 reads = {name: [(f.name, f.getvalue()) for f in files] for name, files in rows}
-            st.session_state["emast_run"] = new_run(marker, {s: [name for name, _ in files] for s, files in reads.items()},
-                                                    bool(check), kind == OWN or bool(settings), marker_now if check else input_now)
+            current = current_run()
+            new = new_run(marker, {s: [name for name, _ in files] for s, files in reads.items()}, bool(check),
+                          kind == OWN or bool(settings), marker_now if check else input_now)
+            st.session_state["emast_run"] = current["run"] = new
             look.set_view("emast_view", "input" if check else "results")
 
     run = st.session_state.get("emast_run")
