@@ -3,6 +3,7 @@ import io
 import os
 import json
 import tempfile
+import threading
 import shutil
 import subprocess
 import base64
@@ -14,6 +15,7 @@ from typing import BinaryIO, Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 import look
 from emast_page import EXAMPLE_ONE, EXAMPLE_PAIR, MSI_PART, emast_page, open_example, plain
@@ -176,40 +178,117 @@ def build_runtime_config(
     return cfg
 
 
-def init_session_state():
-    """Initialize keys in session_state, if needed."""
-    if "results" not in st.session_state:
-        st.session_state["results"] = None  # will hold logs + file list + fastqs
-    if "tmpdir" not in st.session_state:
-        st.session_state["tmpdir"] = None
+def page_state() -> Dict:
+    """
+    What the MSI page remembers. A click ends the script that is still running at its next use of st.session_state. So everything is
+    in one dict: functions get it once and then change it without interruption.
+    """
+    if "msi" not in st.session_state:
+        st.session_state["msi"] = {
+            "results": None,        # the last run, see new_run()
+            "own": None,            # results of the user that the example has set aside
+            "view": "input",        # or "results"
+            "field": 0,             # number of the upload field, see upload_key()
+            "cleared": False,       # see forget_downloads()
+        }
+    return st.session_state["msi"]
 
 
-def clear_results():
-    """Clear results and (optionally) delete temp directory."""
-    tmpdir = st.session_state.get("tmpdir")
-    # Optional: shutil.rmtree(tmpdir, ignore_errors=True)
-    st.session_state["results"] = None
-    st.session_state["tmpdir"] = None
-    back_to_input()
+def new_run(marker: str, belongs_to: str, fastq_files, settings: Dict) -> Dict:
+    """
+    A run that has not started yet, with a new temporary folder. run_msianalyzer_once() fills in the results. belongs_to: the input as
+    text.
+    """
+    return {
+        "folder": tempfile.mkdtemp(prefix="msianalyzer_"),
+        "lock": threading.Lock(),   # so that the folder is not deleted while its files are being packed for the download
+        "deleted": False,
+        "waiting": {"fastq_files": fastq_files, **settings},        # for run_msianalyzer_once()
+        "running": True,
+        "problem": "The run did not finish. Please run the analysis again.",
+        "stdout": "",
+        "stderr": "",
+        "returncode": None,
+        "files": [],
+        "fastq_paths": [],          # full paths for pileup
+        "marker": marker,
+        "command": "",
+        "names": {},
+        "stubs": [],
+        "input": belongs_to,
+        "uploads": [f.file_id for f in fastq_files if hasattr(f, "file_id")],       # the files of the example have none
+    }
 
 
-def back_to_input():
-    """Show the input again. Results of the user that an example had set aside come back."""
-    if st.session_state.get("msi_own"):
-        st.session_state["results"], st.session_state["tmpdir"] = st.session_state.pop("msi_own")
-    look.set_view("msi_view", "input")
+def delete_run(res: Dict):
+    """Delete the folder of a run from the server, with the reads and the results in it."""
+    res["deleted"] = True           # if MSIanalyzer is still running, it can write new files. They are deleted when it ends
+    with res["lock"]:
+        shutil.rmtree(res["folder"], ignore_errors=True)
+
+
+def upload_key(state: Dict) -> str:
+    """The key of the upload field. Streamlit has no command that empties the field, but a field with a new key is empty."""
+    return f"msi_files_{state['field']}"
+
+
+def clear_results(folder: str):
+    """
+    Clear a run: delete its results and its reads from the server, also in the upload field. Results of the user that the example had
+    set aside come back. folder: the run that the button belongs to. The second click of a double click finds another run or none.
+    """
+    state, session = page_state(), get_script_run_ctx()
+    uploads = st.session_state.get(upload_key(state)) or []
+    res = state["results"]
+    if not res or res["folder"] != folder:
+        return
+    state.update(results=state["own"], own=None, view="input", cleared=True)
+    if {f.file_id for f in uploads} & set(res["uploads"]):
+        state["field"] += 1
+        for f in uploads:
+            session.uploaded_file_mgr.remove_file(session_id=session.session_id, file_id=f.file_id)
+    delete_run(res)
+
+
+@st.fragment(run_every=5)
+def forget_downloads(since: float):
+    """
+    After "Clear results". Streamlit keeps a file that was downloaded in its memory until the script has ended twice. So run the page
+    again after 5 seconds, when the browser has fetched a download that was clicked just before. A click does the same, and then the
+    page does not call this function any more. since: when the page was run after "Clear results".
+    """
+    if time.monotonic() - since > 3:        # not the first call, which is part of that run
+        st.rerun()
+
+
+def back_to_input(folder: str):
+    """Show the input again. Results of the user that the example had set aside come back. folder: see clear_results()."""
+    state = page_state()
+    res = state["results"]
+    if not res or res["folder"] != folder:
+        return
+    state["view"] = "input"
+    if state["own"]:
+        state.update(results=state["own"], own=None)
+        delete_run(res)
+
+
+def show_results():
+    page_state()["view"] = "results"
 
 
 # The example of MSIanalyzer (examples/example_marker.json): two files of BAT25, with the settings that the page starts with
 MSI_EXAMPLE = {
     "marker": "BAT25",
-    "min_similarity": 0.85,
-    "anchor_units": 3,
-    "run_tests": False,
-    "skip_variant_summary": False,
-    "threads": 4,
-    "group_map_text": "BVSBWG_3 = Sample1\nBVSBWG_5 = Sample2",
     "belongs_to": "example",
+    "settings": {
+        "min_similarity": 0.85,
+        "anchor_units": 3,
+        "run_tests": False,
+        "skip_variant_summary": False,
+        "threads": 4,
+        "group_map_text": "BVSBWG_3 = Sample1\nBVSBWG_5 = Sample2",
+    },
 }
 
 
@@ -224,13 +303,11 @@ def example_files() -> List[io.BytesIO]:
 
 def open_msi_example():
     """Show the MSI example and run it. Results of the user are set aside until they go back to the input."""
-    last = st.session_state.get("results")
-    look.set_view("msi_view", "results")
-    if last and last["input"] == MSI_EXAMPLE["belongs_to"]:
-        return
-    if last:
-        st.session_state["msi_own"] = (last, st.session_state["tmpdir"])
-    st.session_state["msi_go"] = True
+    state = page_state()
+    last = state["results"]
+    if not last or last["input"] != MSI_EXAMPLE["belongs_to"]:
+        state.update(results=new_run(fastq_files=example_files(), **MSI_EXAMPLE), own=last)
+    state["view"] = "results"
 
 
 def embed_figure(path: str, caption: str):
@@ -277,7 +354,7 @@ def get_reference_for_marker(marker: str) -> str:
 # Core runner (does the heavy work once, stores in session_state)
 # -------------------------------------------------------------------
 def run_msianalyzer_once(
-    marker: str,
+    res: Dict,
     fastq_files,
     min_similarity: float,
     anchor_units: int,
@@ -285,13 +362,55 @@ def run_msianalyzer_once(
     skip_variant_summary: bool,
     threads: int,
     group_map_text: str,
-    belongs_to: str,
 ):
-    """Run MSIanalyzer in a new temporary working directory and store results in session_state. belongs_to: the input as text."""
+    """
+    Run MSIanalyzer in the folder of this run (see new_run) and store the results in `res`. No Streamlit command in here, so that the
+    run is not lost when the user changes something on the page.
+    """
+    try:
+        cmd = prepare_run(res, fastq_files, min_similarity, anchor_units, run_tests, skip_variant_summary, threads, group_map_text)
+    except Exception as e:
+        res["problem"] = f"The run could not be prepared: {plain(e)}"
+        end_run(res, "running")
+        return
 
-    # New temp dir for this run
-    tmpdir = tempfile.mkdtemp(prefix="msianalyzer_")
-    st.session_state["tmpdir"] = tmpdir
+    # 5) Run MSIanalyzer
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=res["folder"],
+            capture_output=True,
+            text=True,
+            timeout=3600,  # 1 hour; adjust if needed
+        )
+    except FileNotFoundError:
+        res["problem"] = "Failed to run `msianalyzer`. Make sure it is installed and in PATH (via `requirements.txt`)."
+    except subprocess.TimeoutExpired:
+        res["problem"] = "MSIanalyzer run timed out."
+    else:
+        # 6) Collect logs and files into the results
+        res.update(
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+            returncode=result.returncode,
+            files=files_in(res["folder"]),
+            problem=error_text(result) if result.returncode else "",
+        )
+    finally:
+        end_run(res, "running")
+
+
+def end_run(res: Dict, which: str):
+    """After MSIanalyzer has ended. which: "running" or "pileup_running"."""
+    if res["deleted"]:
+        delete_run(res)             # what it has written after the first deletion
+    res[which] = False
+
+
+def prepare_run(res: Dict, fastq_files, min_similarity: float, anchor_units: int, run_tests: bool, skip_variant_summary: bool,
+                threads: int, group_map_text: str) -> List[str]:
+    """Write the reads and the config into the folder of the run. Returns the command."""
+    marker, tmpdir = res["marker"], res["folder"]
 
     # 1) Save FASTQs into a subfolder
     fastq_dir = os.path.join(tmpdir, "fastq")
@@ -305,22 +424,16 @@ def run_msianalyzer_once(
         fastq_paths.append(fq_path)
 
     if not fastq_paths:
-        st.error("No FASTQ files were saved. Please re-upload your FASTQ files.")
-        st.stop()
+        raise ValueError("No FASTQ files were saved. Please re-upload your FASTQ files.")
 
     # 2) Build runtime config in memory
-    try:
-        cfg = build_runtime_config(
-            marker=marker,
-            fastq_paths=fastq_paths,
-            min_similarity=min_similarity,
-            anchor_units=anchor_units,
-            user_group_map_text=group_map_text,
-        )
-    except Exception as e:
-        st.error("Failed to build marker configuration.")
-        st.exception(e)
-        st.stop()
+    cfg = build_runtime_config(
+        marker=marker,
+        fastq_paths=fastq_paths,
+        min_similarity=min_similarity,
+        anchor_units=anchor_units,
+        user_group_map_text=group_map_text,
+    )
 
     # 3) Write config to JSON in temp dir
     manifest_path = os.path.join(tmpdir, "manifest_runtime.json")
@@ -336,48 +449,13 @@ def run_msianalyzer_once(
     if threads and threads > 1:
         cmd.extend(["--threads", str(threads)])
 
-    # The results are in session_state before the run starts and are filled in below without any Streamlit command. So they are
-    # not lost when the user changes something on the page during the run.
-    results = {
-        "running": True,
-        "problem": "The run did not finish. Please run the analysis again.",
-        "stdout": "",
-        "stderr": "",
-        "returncode": None,
-        "files": [],
-        "fastq_paths": fastq_paths,  # store full paths for pileup
-        "marker": marker,
-        "command": " ".join(cmd),
-        "names": cfg["markers"][marker]["group_map"],
-        "stubs": [stub_of_path(path) for path in fastq_paths],
-        "input": belongs_to,
-    }
-    st.session_state["results"] = results
-
-    # 5) Run MSIanalyzer
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            timeout=3600,  # 1 hour; adjust if needed
-        )
-    except FileNotFoundError:
-        results["problem"] = "Failed to run `msianalyzer`. Make sure it is installed and in PATH (via `requirements.txt`)."
-    except subprocess.TimeoutExpired:
-        results["problem"] = "MSIanalyzer run timed out."
-    else:
-        # 6) Collect logs and files into the results
-        results.update(
-            stdout=result.stdout or "",
-            stderr=result.stderr or "",
-            returncode=result.returncode,
-            files=files_in(tmpdir),
-            problem=error_text(result) if result.returncode else "",
-        )
-    finally:
-        results["running"] = False
+    res.update(
+        fastq_paths=fastq_paths,
+        command=" ".join(cmd),
+        names=cfg["markers"][marker]["group_map"],
+        stubs=[stub_of_path(path) for path in fastq_paths],
+    )
+    return cmd
 
 
 def files_in(tmpdir: str) -> List[Dict[str, str]]:
@@ -405,19 +483,20 @@ def error_text(result: subprocess.CompletedProcess) -> str:
     return " ".join([*map(plain, said), f"MSIanalyzer exited with non-zero code: {result.returncode}. The details are in the log below."])
 
 
-def run_pileup(marker: str, fastq_path: str):
+def run_pileup(res: Dict, fastq_path: str):
     """
     Run the `msianalyzer pileup` command for the given FASTQ and reference.
-    Uses the same tmpdir as the main analysis and updates results.
+    Uses the folder of the main analysis and updates its results.
     """
 
-    tmpdir = st.session_state.get("tmpdir")
-    if not tmpdir or not os.path.isdir(tmpdir):
+    tmpdir = res["folder"]
+    if not os.path.isdir(tmpdir):
         st.error("No working directory found. Please run the main analysis first.")
         return
 
     try:
-        ref_path = get_reference_for_marker(marker)
+        # Use the marker stored with the results (in case user changed marker in UI)
+        ref_path = get_reference_for_marker(res["marker"])
     except FileNotFoundError as e:
         st.error(str(e))
         return
@@ -430,7 +509,6 @@ def run_pileup(marker: str, fastq_path: str):
     cmd = ["msianalyzer", "pileup", fastq_path, ref_path]
 
     # Execute the pileup. The result goes into `res` without any Streamlit command, so it is not lost when the user opens another part
-    res = st.session_state["results"]
     res["pileup_running"] = True
     try:
         result = subprocess.run(
@@ -447,7 +525,7 @@ def run_pileup(marker: str, fastq_path: str):
         st.error("Pileup command timed out.")
         return
     finally:
-        res["pileup_running"] = False
+        end_run(res, "pileup_running")
 
     res["pileup"] = {
         "fastq": os.path.basename(fastq_path),
@@ -582,7 +660,9 @@ def show_remarks(res: Dict):
 
 def zip_of(res: Dict) -> bytes:
     archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+    with res["lock"], zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        if res["deleted"]:
+            raise FileNotFoundError("These results were deleted.")
         for finfo in res["files"]:
             if finfo["path"] not in res["fastq_paths"] and os.path.isfile(finfo["path"]):
                 z.write(finfo["path"], f"{res['marker']}_results/{finfo['relpath']}")
@@ -674,8 +754,7 @@ def show_pileup(res: Dict):
             st.error("Selected FASTQ not found. Please rerun the analysis.")
         else:
             with st.spinner("Running `msianalyzer pileup`..."):
-                # Use the marker stored with the results (in case user changed marker in UI)
-                run_pileup(marker=res["marker"], fastq_path=fq_full_path)
+                run_pileup(res, fastq_path=fq_full_path)
     elif res.get("pileup_running"):                 # started before something on the page was changed
         with st.spinner("Running `msianalyzer pileup`..."):
             while res["pileup_running"]:
@@ -705,12 +784,8 @@ def show_log(run: Dict):
     st.code(run["stderr"] or "(no stderr)", language=None, wrap_lines=True)
 
 
-def render_results(changed: bool):
-    """Render figures, tables, files and logs from st.session_state['results']."""
-    res = st.session_state.get("results")
-    if not res:
-        return
-
+def render_results(res: Dict, changed: bool):
+    """Render figures, tables, files and logs."""
     if changed:
         st.info("You changed the input after this run. What you see here still belongs to the earlier input.",
                 icon=":material/history:")
@@ -802,7 +877,7 @@ def list_samples(fastq_files, group_map_text: str):
 
 
 def msi_page():
-    init_session_state()
+    state = page_state()
 
     bench = st.container(key="bench_msi")
     results_place = st.container(key="results_msi")
@@ -829,7 +904,7 @@ def msi_page():
             type=["fastq", "fq", "fastq.gz", "fq.gz"],
             accept_multiple_files=True,
             help="Nanopore reads of this marker. You can select multiple FASTQ files at once (e.g. multiple samples or replicates).",
-            key="msi_files",
+            key=upload_key(state),
         )
         with st.expander("Sample names (optional)", type="compact"):
             st.markdown(
@@ -905,53 +980,46 @@ def msi_page():
         if run_clicked and not fastq_files:
             status_place.empty()
             st.error("Please upload at least one FASTQ file.")
-        last = st.session_state["results"]
-        if last and st.session_state.get("msi_view") == "input":
+        last = state["results"]
+        if last and state["view"] == "input":
             st.button("Back to the running analysis" if last["running"] else "Show the last results", key="msi_show", width="stretch",
-                      on_click=look.set_view, args=("msi_view", "results"))
+                      on_click=show_results)
 
-    example = st.session_state.get("msi_go", False)
-    start = example or run_clicked and bool(fastq_files)
-    if start:
-        look.set_view("msi_view", "results")
-    elif not st.session_state["results"] or st.session_state.get("msi_view") == "input":
+    if run_clicked and fastq_files:
+        settings = {"min_similarity": float(min_similarity), "anchor_units": int(anchor_units), "run_tests": run_tests,
+                    "skip_variant_summary": skip_variant_summary, "threads": int(threads), "group_map_text": group_map_text}
+        replaced = [old for old in (last, state["own"]) if old]
+        state.update(results=new_run(marker, input_now, fastq_files, settings), own=None, view="results")
+        for old in replaced:
+            delete_run(old)
+    res = state["results"]
+    if not res or state["view"] == "input":
         return
 
     with results_place:
         look.results_instead_of("bench_msi")
         bar = st.container(horizontal=True, vertical_alignment="center")
         with bar:
-            st.button("Back to the input", key="back_msi", icon=":material/arrow_back:", on_click=back_to_input)
+            st.button("Back to the input", key="back_msi", icon=":material/arrow_back:", on_click=back_to_input, args=(res["folder"],))
             st.space("stretch")
-            st.button("Clear results", key="msi_clear", type="tertiary", on_click=clear_results)
-        if start or st.session_state["results"]["running"]:
+            st.button("Clear results", key="msi_clear", type="tertiary", on_click=clear_results, args=(res["folder"],),
+                      help="Deletes the results and the reads of this run from the server."
+                           + (" The upload field is emptied, too." if res["uploads"] else ""))
+        if res["running"]:
             with st.spinner(
                 "Running MSIanalyzer... this may take a few minutes depending on input size."
             ):
-                # Running will overwrite any previous results and tmpdir
-                if example:
-                    del st.session_state["msi_go"]
-                    run_msianalyzer_once(fastq_files=example_files(), **MSI_EXAMPLE)
-                elif start:
-                    run_msianalyzer_once(
-                        marker=marker,
-                        fastq_files=fastq_files,
-                        min_similarity=float(min_similarity),
-                        anchor_units=int(anchor_units),
-                        run_tests=run_tests,
-                        skip_variant_summary=skip_variant_summary,
-                        threads=int(threads),
-                        group_map_text=group_map_text,
-                        belongs_to=input_now,
-                    )
-                while st.session_state["results"]["running"]:   # started before something on the page was changed
+                waiting = res.pop("waiting", None)
+                if waiting:
+                    run_msianalyzer_once(res, **waiting)
+                while res["running"]:       # started before something on the page was changed
                     time.sleep(0.3)
+                    page_state()            # after another click, the script ends here
 
-        res = st.session_state["results"]
-        st.markdown(f"**{res['marker']}** · " + " · ".join(
-            f"{plain(with_name(stub, res['names']))}: {plain(os.path.basename(p))}" for stub, p in zip(res["stubs"], res["fastq_paths"])))
+        st.markdown(" · ".join([f"**{res['marker']}**"] + [
+            f"{plain(with_name(stub, res['names']))}: {plain(os.path.basename(p))}" for stub, p in zip(res["stubs"], res["fastq_paths"])]))
         # Always render results if present (survive download button clicks)
-        render_results(changed=res["input"] not in (input_now, MSI_EXAMPLE["belongs_to"]))
+        render_results(res, changed=res["input"] not in (input_now, MSI_EXAMPLE["belongs_to"]))
         if has_results(res) or any(is_pileup(f) for f in res["files"]):
             with bar:
                 show_downloads(res)
@@ -991,13 +1059,16 @@ def main():
     st.markdown("Measures the length of short DNA repeats in nanopore reads of PCR products. **Which markers did you amplify?**")
 
     msi_tab, emast_tab = st.tabs(PARTS, key="part", on_change="rerun")
-    with emast_tab:             # first in the code, because the MSI page can end the script with st.stop()
+    with emast_tab:             # first in the code, so that a long run on the MSI page does not hold it up
         try:
             emast_page()
         except Exception as error:      # an error here must not empty the MSI tab
             st.exception(error)
     with msi_tab:
         msi_page()
+    if page_state()["cleared"]:
+        page_state()["cleared"] = False
+        forget_downloads(time.monotonic())
 
 
 if __name__ == "__main__":
