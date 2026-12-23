@@ -1,0 +1,55 @@
+# The look of the web app. One accent colour: the blue-green of xylene cyanol, the dye that shows how far a gel has run.
+# It marks what is measured (the repeat and the most common length) and the one main button. Everything else is grey.
+[client]
+toolbarMode = "viewer"
+
+[theme]
+font = "Source Sans"
+headingFont = "Source Serif"
+codeFont = "Source Code Pro"
+headingFontSizes = ["2rem", "1.75rem", "1.25rem", "1.05rem", "1rem", "1rem"]
+headingFontWeights = [600, 600, 600, 600, 600, 600]
+baseRadius = "6px"
+showWidgetBorder = true
+linkUnderline = true
+
+[theme.light]
+primaryColor = "#00707F"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F6F7"
+textColor = "#0E1517"
+borderColor = "#D3DBDE"
+linkColor = "#00626F"
+codeTextColor = "#0E1517"
+codeBackgroundColor = "#F3F6F7"
+grayTextColor = "#5B696E"
+blueColor = "#4F6D76"
+blueTextColor = "#33515A"
+blueBackgroundColor = "#EAF1F3"
+yellowTextColor = "#6E4400"
+yellowBackgroundColor = "#FFF4DB"
+redTextColor = "#9C2A1E"
+redBackgroundColor = "#FCECEA"
+greenTextColor = "#1F6B45"
+greenBackgroundColor = "#E7F4EC"
+
+[theme.dark]
+# Streamlit writes white on the main button in both modes, so this colour must carry white text. look.py uses a lighter one elsewhere.
+primaryColor = "#00828F"
+backgroundColor = "#12181A"
+secondaryBackgroundColor = "#1C2427"
+textColor = "#E4EAEB"
+borderColor = "#364347"
+linkColor = "#6CCBD6"
+codeTextColor = "#E4EAEB"
+codeBackgroundColor = "#1C2427"
+grayTextColor = "#9DAAAE"
+blueColor = "#7FA3AD"
+blueTextColor = "#BFD3D9"
+blueBackgroundColor = "#1E2B30"
+yellowTextColor = "#F3D08A"
+yellowBackgroundColor = "#33290F"
+redTextColor = "#F5AFA6"
+redBackgroundColor = "#3A1E1B"
+greenTextColor = "#9AD8B6"
+greenBackgroundColor = "#17301F"

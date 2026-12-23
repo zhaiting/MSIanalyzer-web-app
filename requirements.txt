@@ -1,4 +1,6 @@
-streamlit>=1.38
+# Fixed to the version that this app was tested with, because look.py styles parts of the page
+streamlit>=1.59.1,<1.60
+websockets<17
 
-# Install MSIanalyzer directly from GitHub
-msianalyzer @ git+https://github.com/NagelLabHub/MSIanalyzer.git
+# Install MSIanalyzer directly from GitHub, in the version that this app was tested with
+msianalyzer @ git+https://github.com/NagelLabHub/MSIanalyzer.git@v2.0.0

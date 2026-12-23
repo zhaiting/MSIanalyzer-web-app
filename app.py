@@ -1,14 +1,21 @@
 # app.py
+import io
 import os
 import json
 import tempfile
 import shutil
 import subprocess
 import base64
+import time
+import zipfile
 from pathlib import Path
-from typing import Dict, List
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
+import pandas as pd
 import streamlit as st
+
+import look
+from emast_page import EXAMPLE_ONE, EXAMPLE_PAIR, MSI_PART, emast_page, open_example, plain
 
 
 # -------------------------------------------------------------------
@@ -65,6 +72,39 @@ def infer_stub_from_filename(filename: str) -> str:
     return base
 
 
+def infer_stub(filename: str, reads: BinaryIO) -> str:
+    """
+    The sample that a FASTQ file belongs to. MSIanalyzer takes it from the read names, so the page does the same: the reads
+    0_BVSBWG_3, 1_BVSBWG_3, ... belong to BVSBWG_3. The file name decides only if the reads do not name one single sample.
+    """
+    stub = infer_stub_from_filename(filename)
+    samples = set()
+    for i, line in enumerate(reads):
+        if i % 4 or not line.strip():
+            continue
+        if not line.startswith(b"@"):
+            return stub
+        read = (line[1:].split() or [b""])[0].decode("utf-8", "replace")
+        sample = read.split("_", 1)[1] if "_" in read else read
+        if sample == stub:
+            return stub
+        samples.add(sample)
+    return samples.pop() if len(samples) == 1 and "" not in samples else stub
+
+
+def stub_of_path(path: str) -> str:
+    with open(path, "rb") as reads:
+        return infer_stub(path, reads)
+
+
+def stub_of_upload(file) -> str:
+    """Looked up once per file."""
+    known = st.session_state.setdefault("msi_stubs", {})
+    if file.file_id not in known:
+        known[file.file_id] = infer_stub(file.name, io.BytesIO(file.getvalue()))
+    return known[file.file_id]
+
+
 def parse_group_map_text(text: str) -> Dict[str, str]:
     """
     Parse mapping like:
@@ -110,10 +150,10 @@ def build_runtime_config(
     # Parse optional user-specified mapping text
     user_map = parse_group_map_text(user_group_map_text or "")
 
-    # Build group_map based on stubs from filenames
+    # Build group_map based on the samples in the read names
     group_map: Dict[str, str] = {}
     for fq in fastq_paths:
-        stub = infer_stub_from_filename(fq)
+        stub = stub_of_path(fq)
         sample_name = user_map.get(stub, stub)
         group_map[stub] = sample_name
 
@@ -149,6 +189,47 @@ def clear_results():
     # Optional: shutil.rmtree(tmpdir, ignore_errors=True)
     st.session_state["results"] = None
     st.session_state["tmpdir"] = None
+    back_to_input()
+
+
+def back_to_input():
+    """Show the input again. Results of the user that an example had set aside come back."""
+    if st.session_state.get("msi_own"):
+        st.session_state["results"], st.session_state["tmpdir"] = st.session_state.pop("msi_own")
+    look.set_view("msi_view", "input")
+
+
+# The example of MSIanalyzer (examples/example_marker.json): two files of BAT25, with the settings that the page starts with
+MSI_EXAMPLE = {
+    "marker": "BAT25",
+    "min_similarity": 0.85,
+    "anchor_units": 3,
+    "run_tests": False,
+    "skip_variant_summary": False,
+    "threads": 4,
+    "group_map_text": "BVSBWG_3 = Sample1\nBVSBWG_5 = Sample2",
+    "belongs_to": "example",
+}
+
+
+def example_files() -> List[io.BytesIO]:
+    """The reads of the example, like uploaded files."""
+    files = []
+    for path in sorted((Path(__file__).resolve().parent / "msi_example").glob("*.fastq")):
+        files.append(io.BytesIO(path.read_bytes()))
+        files[-1].name = path.name
+    return files
+
+
+def open_msi_example():
+    """Show the MSI example and run it. Results of the user are set aside until they go back to the input."""
+    last = st.session_state.get("results")
+    look.set_view("msi_view", "results")
+    if last and last["input"] == MSI_EXAMPLE["belongs_to"]:
+        return
+    if last:
+        st.session_state["msi_own"] = (last, st.session_state["tmpdir"])
+    st.session_state["msi_go"] = True
 
 
 def embed_svg(path: str, caption: str):
@@ -202,14 +283,13 @@ def run_msianalyzer_once(
     skip_variant_summary: bool,
     threads: int,
     group_map_text: str,
+    belongs_to: str,
 ):
-    """Run MSIanalyzer in a new temporary working directory and store results in session_state."""
+    """Run MSIanalyzer in a new temporary working directory and store results in session_state. belongs_to: the input as text."""
 
     # New temp dir for this run
     tmpdir = tempfile.mkdtemp(prefix="msianalyzer_")
     st.session_state["tmpdir"] = tmpdir
-
-    st.write(f"Working directory: `{tmpdir}`")
 
     # 1) Save FASTQs into a subfolder
     fastq_dir = os.path.join(tmpdir, "fastq")
@@ -217,7 +297,7 @@ def run_msianalyzer_once(
 
     fastq_paths: List[str] = []
     for fobj in fastq_files:
-        fq_path = os.path.join(fastq_dir, fobj.name)
+        fq_path = os.path.join(fastq_dir, os.path.basename(fobj.name))
         with open(fq_path, "wb") as fh:
             fh.write(fobj.read())
         fastq_paths.append(fq_path)
@@ -225,10 +305,6 @@ def run_msianalyzer_once(
     if not fastq_paths:
         st.error("No FASTQ files were saved. Please re-upload your FASTQ files.")
         st.stop()
-
-    st.markdown("**FASTQ files saved:**")
-    for p in fastq_paths:
-        st.write(os.path.basename(p))
 
     # 2) Build runtime config in memory
     try:
@@ -249,11 +325,7 @@ def run_msianalyzer_once(
     with open(manifest_path, "w") as f:
         json.dump(cfg, f, indent=2)
 
-    st.markdown("**Runtime manifest written to:**")
-    st.code(manifest_path)
-
     # 4) Build command
-    st.subheader("Command to be executed")
     cmd = ["msianalyzer", "run-marker", marker, manifest_path]
     if run_tests:
         cmd.append("--run-tests")
@@ -262,7 +334,23 @@ def run_msianalyzer_once(
     if threads and threads > 1:
         cmd.extend(["--threads", str(threads)])
 
-    st.code(" ".join(cmd), language="bash")
+    # The results are in session_state before the run starts and are filled in below without any Streamlit command. So they are
+    # not lost when the user changes something on the page during the run.
+    results = {
+        "running": True,
+        "problem": "The run did not finish. Please run the analysis again.",
+        "stdout": "",
+        "stderr": "",
+        "returncode": None,
+        "files": [],
+        "fastq_paths": fastq_paths,  # store full paths for pileup
+        "marker": marker,
+        "command": " ".join(cmd),
+        "names": cfg["markers"][marker]["group_map"],
+        "stubs": [stub_of_path(path) for path in fastq_paths],
+        "input": belongs_to,
+    }
+    st.session_state["results"] = results
 
     # 5) Run MSIanalyzer
     try:
@@ -273,19 +361,24 @@ def run_msianalyzer_once(
             text=True,
             timeout=3600,  # 1 hour; adjust if needed
         )
-    except FileNotFoundError as e:
-        st.error(
-            "Failed to run `msianalyzer`. Make sure it is installed and in PATH "
-            "(via `requirements.txt`)."
+    except FileNotFoundError:
+        results["problem"] = "Failed to run `msianalyzer`. Make sure it is installed and in PATH (via `requirements.txt`)."
+    except subprocess.TimeoutExpired:
+        results["problem"] = "MSIanalyzer run timed out."
+    else:
+        # 6) Collect logs and files into the results
+        results.update(
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+            returncode=result.returncode,
+            files=files_in(tmpdir),
+            problem=error_text(result) if result.returncode else "",
         )
-        st.exception(e)
-        st.stop()
-    except subprocess.TimeoutExpired as e:
-        st.error("MSIanalyzer run timed out.")
-        st.exception(e)
-        st.stop()
+    finally:
+        results["running"] = False
 
-    # 6) Collect logs and files into session_state
+
+def files_in(tmpdir: str) -> List[Dict[str, str]]:
     files_info = []
     for root, dirs, files in os.walk(tmpdir):
         rel_root = os.path.relpath(root, tmpdir)
@@ -299,44 +392,18 @@ def run_msianalyzer_once(
                     "name": name,
                 }
             )
-
-    st.session_state["results"] = {
-        "stdout": result.stdout or "",
-        "stderr": result.stderr or "",
-        "returncode": result.returncode,
-        "files": files_info,
-        "fastq_paths": fastq_paths,  # store full paths for pileup
-        "marker": marker,
-    }
+    return files_info
 
 
-def refresh_results_files():
-    """Re-scan tmpdir and refresh the file list in st.session_state['results']."""
-    tmpdir = st.session_state.get("tmpdir")
-    res = st.session_state.get("results")
-    if not tmpdir or not res:
-        return
-    if not os.path.isdir(tmpdir):
-        return
-
-    files_info = []
-    for root, dirs, files in os.walk(tmpdir):
-        rel_root = os.path.relpath(root, tmpdir)
-        for name in files:
-            path = os.path.join(root, name)
-            relpath = os.path.join(rel_root, name) if rel_root != "." else name
-            files_info.append(
-                {
-                    "path": path,
-                    "relpath": relpath,
-                    "name": name,
-                }
-            )
-    res["files"] = files_info
-    st.session_state["results"] = res
+def error_text(result: subprocess.CompletedProcess) -> str:
+    """What MSIanalyzer said about the error."""
+    said = [line.strip().lstrip("❌ ").replace('"group_map" gives the label', 'the field "Sample names" gives the name')
+            .replace("its own label", "its own name")
+            for line in (result.stderr or "").splitlines() if line.strip().startswith("❌")]
+    return " ".join([*map(plain, said), f"MSIanalyzer exited with non-zero code: {result.returncode}. The details are in the log below."])
 
 
-def run_pileup_and_show(marker: str, fastq_path: str):
+def run_pileup(marker: str, fastq_path: str):
     """
     Run the `msianalyzer pileup` command for the given FASTQ and reference.
     Uses the same tmpdir as the main analysis and updates results.
@@ -353,17 +420,16 @@ def run_pileup_and_show(marker: str, fastq_path: str):
         st.error(str(e))
         return
 
-    st.write(f"Pileup working directory: `{tmpdir}`")
-
     if not os.path.isfile(fastq_path):
         st.error(f"FASTQ file not found on disk for pileup: {fastq_path}")
         return
 
     # Build the pileup command
     cmd = ["msianalyzer", "pileup", fastq_path, ref_path]
-    st.code(" ".join(cmd), language="bash")
 
-    # Execute the pileup
+    # Execute the pileup. The result goes into `res` without any Streamlit command, so it is not lost when the user opens another part
+    res = st.session_state["results"]
+    res["pileup_running"] = True
     try:
         result = subprocess.run(
             cmd,
@@ -378,273 +444,561 @@ def run_pileup_and_show(marker: str, fastq_path: str):
     except subprocess.TimeoutExpired:
         st.error("Pileup command timed out.")
         return
+    finally:
+        res["pileup_running"] = False
 
-    st.subheader("Pileup command output")
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**stdout (pileup)**")
-        st.text_area("pileup_stdout", result.stdout or "(no stdout)", height=200)
-    with col2:
-        st.markdown("**stderr (pileup)**")
-        st.text_area("pileup_stderr", result.stderr or "(no stderr)", height=200)
+    res["pileup"] = {
+        "fastq": os.path.basename(fastq_path),
+        "command": " ".join(cmd),
+        "stdout": result.stdout or "",
+        "stderr": result.stderr or "",
+        "returncode": result.returncode,
+    }
 
-    if result.returncode != 0:
-        st.error(f"`msianalyzer pileup` exited with code {result.returncode}")
-        return
+    # Update the files list in results, so that the new files can be downloaded, too
+    res["files"] = files_in(tmpdir)
 
-    # Update files list in results so new plots appear in the general "Generated files" section
-    refresh_results_files()
-    st.success("Pileup completed. New files have been added to the generated files list below.")
 
-    # Optionally, also show any image files created by pileup directly
-    plot_files = [
-        finfo["path"]
-        for finfo in st.session_state["results"]["files"]
-        if finfo["name"].lower().endswith((".png", ".jpg", ".jpeg", ".svg"))
-    ]
+# -------------------------------------------------------------------
+# Results (no heavy work)
+# -------------------------------------------------------------------
+FIGURES = (".png", ".jpg", ".jpeg", ".svg")
+TABLES = (".csv", ".tsv")
 
-    if plot_files:
-        st.subheader("Pileup Plot Results")
-        for filepath in plot_files:
-            name = os.path.basename(filepath)
-            if name.lower().endswith(".svg"):
-                st.markdown(f"**SVG: {name}**")
-                embed_svg(filepath, caption=name)
+# what a table has in its name, its title on the page
+TITLES = (("genotype_", "Genotypes"), ("summary_", "Reads per repeat length"), ("_dm_stats_", "Tests of the variant signatures"),
+          ("variant_signatures_", "Reads per variant signature"), ("hierarchical_tests", "Tests"))
+
+# title of the tab, what its files have in their name
+SECTIONS = (
+    ("Repeat lengths", ("repeat_units_bar", "genotype_", "summary_")),
+    ("Interruptions", ("repeat_interruptions",)),
+    ("Variant signatures", ("variant_signature",)),
+    ("Tests", ("hierarchical_tests", "proportion_diff")),
+)
+
+# group, what the file has in its name, what is in it
+FILES = (
+    ("Figures", "_bar.svg", "Reads per repeat length"),
+    ("Figures", "proportion_diff.svg", "Difference between the groups"),
+    ("Figures", "repeat_interruptions.png", "Interruptions inside the repeat"),
+    ("Figures", "variant_signature_summary.png", "Variant signatures per sample"),
+    ("Figures", ".svg", "Figure"),
+    ("Figures", ".png", "Figure"),
+    ("Tables", "genotype_", "Genotype of every sample"),
+    ("Tables", "summary_", "Reads per repeat length"),
+    ("Tables", "_dm_stats_", "Tests of the variant signatures"),
+    ("Tables", "variant_signatures_", "Reads per variant signature"),
+    ("Tables", "hierarchical_tests", "Tests"),
+    ("Tables", ".csv", "Table"),
+    ("Reads", ".feather", "One line per read, for R or Python"),
+    ("Pileup", "aln", "Figure or alignment of the pileup"),
+    ("Input", "manifest_runtime.json", "Marker, settings and files of this run"),
+    ("Input", ".f", "Your reads"),
+    ("Other files", "", ""),
+)
+
+
+def is_pileup(finfo: Dict) -> bool:
+    return finfo["relpath"].startswith("pileup_tmp")
+
+
+def files_of_run(res: Dict, words: Tuple[str, ...]) -> List[Dict]:
+    """Files that MSIanalyzer wrote, in the order of the words in their names."""
+    files = sorted((f for f in res["files"] if not is_pileup(f) and f["path"] not in res["fastq_paths"]), key=lambda f: f["name"])
+    return [f for word in words for f in files if word in f["name"]]
+
+
+def show_figure(finfo: Dict):
+    """A figure as MSIanalyzer made it."""
+    if finfo["name"].lower().endswith(".svg"):
+        embed_svg(finfo["path"], caption=finfo["name"])
+    else:
+        st.image(finfo["path"])
+
+
+def read_table(finfo: Dict) -> Optional[pd.DataFrame]:
+    """A table as MSIanalyzer wrote it."""
+    tab = "\t" if finfo["name"].endswith(".tsv") else ","
+    two_titles = "_dm_stats_" in finfo["name"]                          # this one has two title lines
+    try:
+        data = pd.read_csv(finfo["path"], sep=tab, header=[0, 1] if two_titles else 0, keep_default_na=False, na_values=[""],
+                           dtype=None if two_titles else {"group_id": str, "KO": str, "WT": str})     # names such as 01 and NA
+    except (OSError, ValueError):
+        return None
+    if two_titles:
+        data.columns = [" · ".join(str(part) for part in column) for column in data.columns]
+    return data
+
+
+def genotypes(res: Dict) -> List[Tuple[str, str, str]]:
+    """What MSIanalyzer wrote to its genotype table, in words: (sample name, repeat units, number of reads)."""
+    table = next((read_table(f) for f in files_of_run(res, ("genotype_",)) if f["name"].endswith(".tsv")), None)
+    if table is None or not {"group_id", "n_reads", *(f"allele{i}_{what}" for i in (1, 2) for what in ("units", "support"))} <= set(table):
+        return []
+    found = []
+    for row in table.to_dict("records"):
+        alleles = [(f"{row[f'allele{i}_units']:.0f}", f"{row[f'allele{i}_support']:.0f}") for i in (1, 2)
+                   if pd.notna(row[f"allele{i}_units"])]
+        name = str(res["names"].get(str(row["group_id"]), row["group_id"]))
+        units = f"{' and '.join(u for u, _ in alleles)} repeat units" if alleles else "no genotype"
+        reads = f"seen in {' and '.join(n for _, n in alleles)} of " if alleles else ""
+        reads += f"{row['n_reads']} usable reads"
+        found.append((name, units, reads))
+    return found
+
+
+def headline(res: Dict) -> str:
+    """The genotypes in one sentence."""
+    found, count = genotypes(res), len(res["names"])
+    if not has_results(res):
+        return f"{res['marker']}: no results"
+    if not 1 <= len(found) <= 4:
+        return f"{res['marker']}: {count} sample{'' if count == 1 else 's'} analyzed."
+    return f"{res['marker']}: {', '.join(f'{units} in {name}' for name, units, _ in found)}."
+
+
+def has_results(res: Dict) -> bool:
+    """Whether MSIanalyzer wrote more than what it was given: the reads and the config file."""
+    return any(f["path"] not in res["fastq_paths"] and f["name"] != "manifest_runtime.json" and not is_pileup(f) for f in res["files"])
+
+
+CHECK_NAMES = (
+    "Check that the reads belong to this marker. Check also the read names: all reads of a sample need the same name after the first "
+    "`_`, for example `0_BVSBWG_3`, `1_BVSBWG_3` and so on.")
+
+
+def show_remarks(res: Dict):
+    """The warnings of MSIanalyzer from its log, and the samples that are missing in its genotype table."""
+    if not has_results(res):
+        st.warning(f"MSIanalyzer finished, but it wrote no tables and no figures. This happens when no read could be used. {CHECK_NAMES}")
+        return                                                          # the log is open in this case
+    found = genotypes(res)
+    missing = [str(name) for name in dict.fromkeys(res["names"].values()) if name not in {n for n, _, _ in found}] if found else []
+    said = [line.strip().lstrip("⚠️ ") for line in res["stdout"].splitlines() if line.strip().startswith("⚠")]
+    if missing or said:
+        st.warning("\n".join([*([f"- **No genotype for {plain(', '.join(missing))}**, because no read could be used. {CHECK_NAMES}"]
+                                if missing else []), *(f"- MSIanalyzer: {plain(line)}" for line in dict.fromkeys(said))]))
+
+
+def zip_of(res: Dict) -> bytes:
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for finfo in res["files"]:
+            if finfo["path"] not in res["fastq_paths"] and os.path.isfile(finfo["path"]):
+                z.write(finfo["path"], f"{res['marker']}_results/{finfo['relpath']}")
+    return archive.getvalue()
+
+
+def show_downloads(res: Dict):
+    """Everything in one file, except the uploaded reads."""
+    st.download_button(
+        "Download all results (.zip)",
+        data=lambda: zip_of(res),
+        file_name=f"{res['marker']}_results.zip",
+        mime="application/zip",
+        key="msi_zip",
+        type="secondary" if res["problem"] else "primary",
+        icon=":material/download:",
+        help="All tables and figures of this run, without your reads.",
+    )
+
+
+def show_files(res: Dict):
+    """Every file with a download button, sorted by kind."""
+    def place(finfo: Dict) -> int:
+        name = "aln" if is_pileup(finfo) else ".fastq" if finfo["path"] in res["fastq_paths"] else finfo["name"]
+        return next(i for i, (_, word, _) in enumerate(FILES) if word in name)
+
+    def content(path: str) -> bytes:
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    group = ""
+    for finfo in sorted((f for f in res["files"] if os.path.isfile(f["path"])), key=lambda f: (place(f), f["relpath"])):
+        title, _, about = FILES[place(finfo)]
+        if title != group:
+            group = title
+            st.markdown(f"**{title}**")
+        look.file_row(plain(finfo["name"]), about, os.path.getsize(finfo["path"]), lambda path=finfo["path"]: content(path),
+                      key=finfo["path"], file_name=finfo["relpath"])
+
+
+def table_title(name: str) -> str:
+    return next((title for word, title in TITLES if word in name), "Table")
+
+
+def show_section(res: Dict, words: Tuple[str, ...]):
+    files = files_of_run(res, words)
+    figures = [f for f in files if f["name"].lower().endswith(FIGURES)]
+    found = genotypes(res) if "genotype_" in words else []
+    left, right = st.columns([3, 2], gap="large", vertical_alignment="center" if len(found) <= 4 else "top") if found and figures else (
+        st.container(), st.container())
+    with left:
+        for finfo in figures:
+            with st.container(key=f"figure_{finfo['name']}"):
+                show_figure(finfo)
+    with right:
+        for name, units, reads in found:
+            st.markdown(f"**{plain(name)}**  \n{units}, {reads}")
+    for finfo in files:
+        if finfo["name"].endswith(TABLES):
+            data = read_table(finfo)
+            if data is None:
+                continue
+            if finfo["name"].startswith("genotype_"):
+                st.markdown(f"**{table_title(finfo['name'])}** :gray[{plain(finfo['name'])}]")
+                st.dataframe(data, hide_index=True, placeholder="")
             else:
-                st.image(filepath, caption=name)
-            with open(filepath, "rb") as fh:
-                data = fh.read()
-            st.download_button(
-                label=f"Download {name}",
-                data=data,
-                file_name=name,
-                key=f"pileup_{name}",
-            )
+                with st.expander(f"{table_title(finfo['name'])} :gray[({plain(finfo['name'])})]"):
+                    st.dataframe(data, hide_index=True, placeholder="")
 
 
-# -------------------------------------------------------------------
-# UI rendering of stored results (no heavy work)
-# -------------------------------------------------------------------
-def render_results():
-    """Render logs and generated files from st.session_state['results']."""
+def show_pileup(res: Dict):
+    fastq_paths = res["fastq_paths"]
+    fastq_basenames = [os.path.basename(p) for p in fastq_paths]
+
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        pileup_fastq = st.selectbox(
+            "Select a FASTQ file to generate pileup",
+            options=fastq_basenames,
+            key="msi_pileup_file",
+            width=360,
+        )
+        clicked = st.button("Generate pileup plot", key="msi_pileup")
+
+    if clicked:
+        try:
+            idx = fastq_basenames.index(pileup_fastq)
+            fq_full_path = fastq_paths[idx]
+        except (ValueError, IndexError):
+            st.error("Selected FASTQ not found. Please rerun the analysis.")
+        else:
+            with st.spinner("Running `msianalyzer pileup`..."):
+                # Use the marker stored with the results (in case user changed marker in UI)
+                run_pileup(marker=res["marker"], fastq_path=fq_full_path)
+    elif res.get("pileup_running"):                 # started before something on the page was changed
+        with st.spinner("Running `msianalyzer pileup`..."):
+            while res["pileup_running"]:
+                time.sleep(0.3)
+
+    pileup = res.get("pileup")
+    if not pileup:
+        return
+    if pileup["returncode"] != 0:
+        st.error(f"`msianalyzer pileup` exited with code {pileup['returncode']}. The details are in the log below.")
+    else:
+        st.markdown(f"**Pileup of {plain(pileup['fastq'])}**")
+        for finfo in res["files"]:
+            if is_pileup(finfo) and finfo["name"].lower().endswith(FIGURES):
+                with st.container(key=f"figure_pileup_{finfo['name']}"):
+                    show_figure(finfo)
+    with st.expander("Log of the pileup"):
+        show_log(pileup)
+
+
+def show_log(run: Dict):
+    st.markdown("**Command**")
+    st.code(run["command"], language=None, wrap_lines=True)
+    st.markdown("**Messages (stdout)**")
+    st.code(run["stdout"] or "(no stdout)", language=None, wrap_lines=True)
+    st.markdown("**Warnings and errors (stderr)**")
+    st.code(run["stderr"] or "(no stderr)", language=None, wrap_lines=True)
+
+
+def render_results(changed: bool):
+    """Render figures, tables, files and logs from st.session_state['results']."""
     res = st.session_state.get("results")
     if not res:
         return
 
-    st.subheader("MSIanalyzer output")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**stdout**")
-        st.text_area("stdout", res["stdout"] or "(no stdout)", height=200)
-    with col2:
-        st.markdown("**stderr**")
-        st.text_area("stderr", res["stderr"] or "(no stderr)", height=200)
-
-    if res["returncode"] != 0:
-        st.error(f"MSIanalyzer exited with non-zero code: {res['returncode']}")
+    if changed:
+        st.info("You changed the input after this run. What you see here still belongs to the earlier input.",
+                icon=":material/history:")
+    if res["problem"]:
+        st.header("MSIanalyzer stopped with an error", anchor=False)
+        st.error(res["problem"])
     else:
-        st.success("MSIanalyzer finished successfully.")
+        st.header(plain(headline(res)), anchor=False)
+        show_remarks(res)
 
-    st.subheader("Generated files")
+    sections = [s for s in SECTIONS if files_of_run(res, s[1])]
+    known = [f["path"] for s in sections for f in files_of_run(res, s[1])]
+    other = [f for f in res["files"] if f["name"].lower().endswith(FIGURES) and f["path"] not in known and not is_pileup(f)]
+    titles = [title for title, _ in sections] + (["Other figures"] if other else []) + ["Pileup"]
+    tabs = st.tabs(titles, key="msi_tabs")
+    for tab, (_, words) in zip(tabs, sections):
+        with tab:
+            show_section(res, words)
+    if other:
+        with tabs[-2]:
+            show_section({**res, "files": other}, tuple(f["name"] for f in other))
+    with tabs[-1]:
+        show_pileup(res)
 
-    for finfo in res["files"]:
-        path = finfo["path"]
-        relpath = finfo["relpath"]
-        name = finfo["name"]
+    st.subheader("Files and log", anchor=False)
+    with st.expander("Download single files"):
+        show_files(res)
+    with st.expander("Log", expanded=bool(res["problem"]) or not has_results(res)):
+        show_log(res)
 
-        # Preview images: PNG/JPG
-        if name.lower().endswith((".png", ".jpg", ".jpeg")):
-            st.image(path, caption=f"Preview: {relpath}")
 
-        # Preview SVG
-        if name.lower().endswith(".svg"):
-            st.markdown(f"**SVG preview: {relpath}**")
-            embed_svg(path, caption=relpath)
+# -------------------------------------------------------------------
+# MSI page
+# -------------------------------------------------------------------
+@st.cache_data
+def reference_sequence(marker: str) -> str:
+    with open(get_reference_for_marker(marker), encoding="utf-8") as fh:
+        return fh.read()
 
-        # Download button for every file
-        try:
-            with open(path, "rb") as fh:
-                data = fh.read()
-        except OSError:
-            continue
 
-        st.download_button(
-            label=f"Download {relpath}",
-            data=data,
-            file_name=relpath,
-            key=path,  # must be unique per file
+def draw_marker(marker: str):
+    """The PCR product of the marker, for orientation. It is not used in the analysis."""
+    try:
+        product = look.product({**MARKERS[marker], "reference_seq": reference_sequence(marker)})
+    except OSError:
+        product = None
+    if product:
+        st.html(look.picture(product, f"{MARKERS[marker]['motif']} repeat"))
+        st.caption("Drawn to scale from the human genome (hg38), not from your reads.")
+
+
+def with_name(stub: str, names: Dict[str, str]) -> str:
+    """The name from the reads and, if there is one, the name that the user gave."""
+    return stub if names.get(stub, stub) == stub else f"{stub} = {names[stub]}"
+
+
+def read_status(file) -> look.Status:
+    """Like look.read_status, but MSIanalyzer reads only unzipped files for these markers."""
+    if file.getvalue()[:2] == b"\x1f\x8b":
+        return look.Status("zipped file, please unzip it first", bad=True)
+    return look.read_status(file)
+
+
+def to_check(fastq_files, group_map_text: str) -> List[str]:
+    """What looks wrong with the files and names. Only a hint: the run can always be started."""
+    status = [(f.name, read_status(f)) for f in fastq_files]
+    wrong = [f"{name}: {s.text}" for name, s in status if s.bad]
+    files = [f.name for f in fastq_files]
+    wrong += [f"{files.count(name)} files are called {name}. Only the last one is used. Give every file its own name"
+              for name in dict.fromkeys(files) if files.count(name) > 1]
+    names = parse_group_map_text(group_map_text or "")
+    samples = [names.get(stub, stub) for stub in dict.fromkeys(stub_of_upload(f) for f in fastq_files)]
+    wrong += [f"two samples have the name {name}" for name in dict.fromkeys(samples) if samples.count(name) > 1]
+    return [plain(text) for text in wrong]
+
+
+def list_samples(fastq_files, group_map_text: str):
+    """The uploaded files, with the sample names that the run will use."""
+    names = parse_group_map_text(group_map_text or "")
+    samples: Dict[str, List[Tuple[str, look.Status]]] = {}
+    for f in fastq_files:
+        stub = stub_of_upload(f)
+        samples.setdefault(with_name(stub, names), []).append((plain(f.name), read_status(f)))
+    for name, files in samples.items():
+        look.sample_line(plain(name), files, short=len(samples) > 3)
+    unused = sorted(set(names) - {stub_of_upload(f) for f in fastq_files})
+    if unused and fastq_files:
+        st.caption(f"No file for these names: {plain(', '.join(unused))}")
+
+
+def msi_page():
+    init_session_state()
+
+    bench = st.container(key="bench_msi")
+    results_place = st.container(key="results_msi")
+    inputs, side = bench.columns([3, 2], gap="medium")
+
+    with inputs.container(border=True, key="card_msi_marker"):
+        st.subheader("Marker", anchor=False, help="Marker name passed to `msianalyzer run-marker`.")
+        marker = st.pills(
+            "Marker",
+            options=list(MARKERS.keys()),
+            default=list(MARKERS.keys())[0],
+            required=True,
+            key="msi_marker",
+            label_visibility="collapsed",
         )
+        st.markdown("The five markers of the Bethesda panel, with repeat units of 1 or 2 bases. Measured with engine v1, the "
+                    "published method.")
+
+    with inputs.container(border=True, key="card_msi_reads"):
+        st.subheader("Reads", anchor=False)
+        st.caption(look.UPLOAD_NOTE)
+        fastq_files = st.file_uploader(
+            "Upload FASTQ file(s) for this marker",
+            type=["fastq", "fq", "fastq.gz", "fq.gz"],
+            accept_multiple_files=True,
+            help="Nanopore reads of this marker. You can select multiple FASTQ files at once (e.g. multiple samples or replicates).",
+            key="msi_files",
+        )
+        with st.expander("Sample names (optional)", type="compact"):
+            st.markdown(
+                "The name of a sample comes from its reads: `0_BVSBWG_3`, `1_BVSBWG_3` and so on belong to `BVSBWG_3`. To see "
+                "another name in the figures, write one line per sample. The tables keep the name from the reads."
+            )
+            stubs = list(dict.fromkeys(stub_of_upload(f) for f in fastq_files or []))
+            group_map_text = st.text_area(
+                "Name from the reads = sample name",
+                value="",
+                height=100,
+                placeholder="\n".join(f"{stub} = Sample{i}" for i, stub in enumerate(stubs or ["BVSBWG_3"], 1)),
+                key="msi_names",
+            )
+
+    with inputs.expander("**Settings** (optional)"):
+        st.markdown("Everything is already set. Most runs need no change.")
+        left, right = st.columns(2)
+        min_similarity = left.number_input(
+            "Minimum similarity (`min_similarity`)",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.85,
+            step=0.01,
+            help="Similarity threshold for anchor-extension matching.",
+        )
+        anchor_units = right.number_input(
+            "Anchor units (`anchor_units`)",
+            min_value=1,
+            max_value=20,
+            value=3,
+            step=1,
+            help="Number of repeat units used as the anchor.",
+        )
+        threads = left.number_input(
+            "Threads (`--threads`)",
+            min_value=1,
+            max_value=32,
+            value=4,
+            step=1,
+            help="Number of threads to use for MSIanalyzer (if >1, `--threads` is used).",
+        )
+        run_tests = st.checkbox(
+            "Run MSIanalyzer tests (`--run-tests`)",
+            value=False,
+            help="Statistical tests that compare every other sample with the first one. They need at least two samples. Adds "
+                 "`--run-tests` to the command.",
+        )
+        skip_variant_summary = st.checkbox(
+            "Skip variant summary (`--skip-variant-summary`)",
+            value=False,
+            help="If checked, `--skip-variant-summary` is added to the command.",
+        )
+
+    input_now = json.dumps([marker, min_similarity, anchor_units, threads, run_tests, skip_variant_summary, group_map_text,
+                            [f.file_id for f in fastq_files or []]])
+
+    with side.container(border=True, key="panel_msi"):
+        st.subheader("Your run", anchor=False)
+        st.markdown(f"**{marker}** · repeat unit {MARKERS[marker]['motif']}")
+        draw_marker(marker)
+        list_samples(fastq_files or [], group_map_text)
+        now = {"min_similarity": (min_similarity, 0.85), "anchor_units": (anchor_units, 3), "threads": (threads, 4),
+               "run-tests": (run_tests, False), "skip-variant-summary": (skip_variant_summary, False)}
+        changed = [name for name, (value, usual) in now.items() if value != usual]
+        if changed:
+            st.markdown(f":material/tune: Changed settings: {plain(', '.join(changed))}")
+        status_place = st.empty()
+        with status_place.container():
+            look.missing_line([] if fastq_files else ["at least one FASTQ file"], to_check(fastq_files or [], group_map_text),
+                              "Ready to run")
+        run_clicked = st.button("Run analysis", type="primary" if fastq_files else "secondary", key="msi_run", width="stretch")
+        if run_clicked and not fastq_files:
+            status_place.empty()
+            st.error("Please upload at least one FASTQ file.")
+        last = st.session_state["results"]
+        if last and st.session_state.get("msi_view") == "input":
+            st.button("Back to the running analysis" if last["running"] else "Show the last results", key="msi_show", width="stretch",
+                      on_click=look.set_view, args=("msi_view", "results"))
+
+    example = st.session_state.get("msi_go", False)
+    start = example or run_clicked and bool(fastq_files)
+    if start:
+        look.set_view("msi_view", "results")
+    elif not st.session_state["results"] or st.session_state.get("msi_view") == "input":
+        return
+
+    with results_place:
+        look.results_instead_of("bench_msi")
+        bar = st.container(horizontal=True, vertical_alignment="center")
+        with bar:
+            st.button("Back to the input", key="back_msi", icon=":material/arrow_back:", on_click=back_to_input)
+            st.space("stretch")
+            st.button("Clear results", key="msi_clear", type="tertiary", on_click=clear_results)
+        if start or st.session_state["results"]["running"]:
+            with st.spinner(
+                "Running MSIanalyzer... this may take a few minutes depending on input size."
+            ):
+                # Running will overwrite any previous results and tmpdir
+                if example:
+                    del st.session_state["msi_go"]
+                    run_msianalyzer_once(fastq_files=example_files(), **MSI_EXAMPLE)
+                elif start:
+                    run_msianalyzer_once(
+                        marker=marker,
+                        fastq_files=fastq_files,
+                        min_similarity=float(min_similarity),
+                        anchor_units=int(anchor_units),
+                        run_tests=run_tests,
+                        skip_variant_summary=skip_variant_summary,
+                        threads=int(threads),
+                        group_map_text=group_map_text,
+                        belongs_to=input_now,
+                    )
+                while st.session_state["results"]["running"]:   # started before something on the page was changed
+                    time.sleep(0.3)
+
+        res = st.session_state["results"]
+        st.markdown(f"**{res['marker']}** · " + " · ".join(
+            f"{plain(with_name(stub, res['names']))}: {plain(os.path.basename(p))}" for stub, p in zip(res["stubs"], res["fastq_paths"])))
+        # Always render results if present (survive download button clicks)
+        render_results(changed=res["input"] not in (input_now, MSI_EXAMPLE["belongs_to"]))
+        if has_results(res) or any(is_pileup(f) for f in res["files"]):
+            with bar:
+                show_downloads(res)
 
 
 # -------------------------------------------------------------------
 # Main UI
 # -------------------------------------------------------------------
+PARTS = [MSI_PART, "**EMAST** and your own markers"]
+
+
+# what the menu shows, and what a click opens: the part of the page and a function
+EXAMPLES = {
+    "MSI: two samples (BAT25)": (PARTS[0], open_msi_example),
+    "EMAST: tumor and normal (D20S82)": (PARTS[1], lambda: open_example(EXAMPLE_PAIR)),
+    "EMAST: one sample (D20S82)": (PARTS[1], lambda: open_example(EXAMPLE_ONE)),
+}
+
+
+def show_example():
+    part, open_it = EXAMPLES[st.session_state["example"]]
+    st.session_state["part"] = part
+    open_it()
+
+
 def main():
-    st.set_page_config(page_title="MSIanalyzer Web App", layout="wide")
-    init_session_state()
+    st.set_page_config(page_title="MSIanalyzer Web App", page_icon=":material/straighten:", layout="wide")
+    st.html(look.STYLE)
 
-    st.title("MSIanalyzer Web Interface")
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", key="head"):
+        with st.container(horizontal=True, vertical_alignment="center", width="content", key="name"):
+            look.sign()
+            st.title("MSIanalyzer", anchor=False, width="content")
+        with st.container(horizontal=True, vertical_alignment="center", width="content", key="links"):
+            st.menu_button("Examples", list(EXAMPLES), key="example", type="tertiary", on_click=show_example)
+            st.markdown("[Help and questions](https://github.com/NagelLabHub/MSIanalyzer)", width="content")
+    st.markdown("Measures the length of short DNA repeats in nanopore reads of PCR products. **Which markers did you amplify?**")
 
-    st.markdown(
-        """
-        This web app provides a browser-based interface to the
-        [**MSIanalyzer**](https://github.com/NagelLabHub/MSIanalyzer) command-line tool.
-
-        **Workflow:**
-
-        1. Select the Bethesda panel marker (BAT25, BAT26, D2S123, D5S346, D17S250).
-        2. Optionally adjust `min_similarity` and `anchor_units`.
-        3. Upload one or more FASTQ files (Nanopore reads for that marker).
-        4. Optionally provide a mapping from FASTQ-derived IDs to sample/group names.
-        5. Click **Run analysis**.
-        6. Optionally generate a pileup plot for one of the FASTQs.
-        7. You can download any output files without losing the others.
-        8. Click **Clear results** if you want to reset and start again.
-
-        Questions or issues: open an issue on the GitHub repo.
-        """
-    )
-
-    # Top-level controls
-    st.header("1. Marker and parameters")
-
-    marker = st.selectbox(
-        "Marker",
-        options=list(MARKERS.keys()),
-        index=0,
-        help="Marker name passed to `msianalyzer run-marker`.",
-    )
-
-    min_similarity = st.number_input(
-        "Minimum similarity (`min_similarity`)",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.85,
-        step=0.01,
-        help="Similarity threshold for anchor-extension matching.",
-    )
-
-    anchor_units = st.number_input(
-        "Anchor units (`anchor_units`)",
-        min_value=1,
-        max_value=20,
-        value=3,
-        step=1,
-        help="Number of repeat units used as the anchor.",
-    )
-
-    run_tests = st.checkbox(
-        "Run MSIanalyzer tests (`--run-tests`)",
-        value=False,
-        help="If checked, `--run-tests` is added to the command.",
-    )
-
-    skip_variant_summary = st.checkbox(
-        "Skip variant summary (`--skip-variant-summary`)",
-        value=False,
-        help="If checked, `--skip-variant-summary` is added to the command.",
-    )
-
-    threads = st.number_input(
-        "Threads (`--threads`)",
-        min_value=1,
-        max_value=32,
-        value=4,
-        step=1,
-        help="Number of threads to use for MSIanalyzer (if >1, `--threads` is used).",
-    )
-
-    st.header("2. Upload FASTQ files")
-
-    fastq_files = st.file_uploader(
-        "Upload FASTQ file(s) for this marker",
-        type=["fastq", "fq", "fastq.gz", "fq.gz"],
-        accept_multiple_files=True,
-        help="You can select multiple FASTQ files at once (e.g. multiple samples or replicates).",
-    )
-
-    st.header("3. Optional: specify sample names")
-
-    st.markdown(
-        """
-        By default, sample IDs are inferred from FASTQ filenames by removing the extension
-        and dropping the last underscore-delimited token (e.g., `BVSBWG_3_500x.fastq` → stub `BVSBWG_3`),
-        and the stub itself is used as the sample name.
-
-        You can override this by providing mappings like:
-
-        BVSBWG_3 = Sample1
-
-        One mapping per line, `stub = SampleName`.
-        """
-    )
-
-    group_map_text = st.text_area(
-        "Optional stub → sample name mapping",
-        value="",
-        height=120,
-    )
-
-    st.header("4. Run / Clear")
-
-    cols = st.columns(2)
-    with cols[0]:
-        run_clicked = st.button("Run analysis")
-    with cols[1]:
-        clear_clicked = st.button("Clear results")
-
-    if clear_clicked:
-        clear_results()
-        st.info("Results cleared. You can upload new files and run again.")
-
-    if run_clicked:
-        if not fastq_files:
-            st.error("Please upload at least one FASTQ file.")
-        else:
-            with st.spinner(
-                "Running MSIanalyzer... this may take a few minutes depending on input size."
-            ):
-                # Running will overwrite any previous results and tmpdir
-                run_msianalyzer_once(
-                    marker=marker,
-                    fastq_files=fastq_files,
-                    min_similarity=float(min_similarity),
-                    anchor_units=int(anchor_units),
-                    run_tests=run_tests,
-                    skip_variant_summary=skip_variant_summary,
-                    threads=int(threads),
-                    group_map_text=group_map_text,
-                )
-
-    st.header("5. Pileup Plot")
-
-    res = st.session_state.get("results")
-    if not res or not res.get("fastq_paths"):
-        st.info("Run the main analysis first to enable pileup plotting.")
-    else:
-        fastq_paths = res["fastq_paths"]
-        fastq_basenames = [os.path.basename(p) for p in fastq_paths]
-
-        pileup_fastq = st.selectbox(
-            "Select a FASTQ file to generate pileup",
-            options=fastq_basenames,
-        )
-
-        if st.button("Generate pileup plot"):
-            try:
-                idx = fastq_basenames.index(pileup_fastq)
-                fq_full_path = fastq_paths[idx]
-            except (ValueError, IndexError):
-                st.error("Selected FASTQ not found. Please rerun the analysis.")
-            else:
-                with st.spinner("Running `msianalyzer pileup`..."):
-                    # Use the marker stored with the results (in case user changed marker in UI)
-                    marker_for_pileup = res.get("marker", marker)
-                    run_pileup_and_show(marker=marker_for_pileup, fastq_path=fq_full_path)
-
-    # Always render results if present (survive download button clicks)
-    render_results()
+    msi_tab, emast_tab = st.tabs(PARTS, key="part", on_change="rerun")
+    with emast_tab:             # first in the code, because the MSI page can end the script with st.stop()
+        try:
+            emast_page()
+        except Exception as error:      # an error here must not empty the MSI tab
+            st.exception(error)
+    with msi_tab:
+        msi_page()
 
 
 if __name__ == "__main__":
